@@ -11,6 +11,8 @@ import {
     getDocs,
     getCountFromServer,
     documentId,
+    updateDoc, // Import untuk verifikasi setoran
+    doc        // Import untuk verifikasi setoran
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import {
@@ -281,6 +283,9 @@ export default function SuperAdminDashboard() {
     const [showAll, setShowAll] = useState(false);
     const recentRef = useRef<HTMLDivElement>(null);
 
+    // State untuk menyimpan data rekap cash panitia
+    const [cashRecap, setCashRecap] = useState<any[]>([]);
+
     useEffect(() => {
         let cancelled = false;
 
@@ -290,6 +295,59 @@ export default function SuperAdminDashboard() {
                 if (cancelled) return;
                 setStats(s);
                 setRecent(r);
+
+                // Load data rekap cash panitia
+                try {
+                    const usersSnap = await getDocs(query(collection(db, "users"), where("role", "==", "admin")));
+                    const panitias = usersSnap.docs.map(d => ({ id: d.id, name: d.data().name || d.data().email }));
+                    
+                    // Gunakan koleksi "payments" dan field "method" == "cash"
+                    const txSnap = await getDocs(query(collection(db, "payments"), where("method", "==", "cash")));
+                    const transactions = txSnap.docs.map(d => d.data());
+
+                    // Gunakan koleksi "deposits"
+                    const depSnap = await getDocs(collection(db, "deposits"));
+                    const deposits = depSnap.docs.map(d => ({ id: d.id, ...d.data() })) as any[];
+
+                    const recaps = panitias.map(p => {
+                        // LOGIKA DIPERKETAT: Menggunakan String().trim() agar kebal typo dan spasi
+                        const totalCash = transactions
+                            .filter((tx: any) => {
+                                const txReceiver = String(tx.received_by || "").trim().toLowerCase();
+                                const pName = String(p.name || "").trim().toLowerCase();
+                                const pId = String(p.id || "").trim().toLowerCase();
+                                return txReceiver === pName || txReceiver === pId;
+                            })
+                            .reduce((sum, tx: any) => sum + (Number(tx.amount) || 0), 0);
+
+                        const totalDeposited = deposits
+                            .filter((d: any) => 
+                                String(d.panitiaId || "").trim() === String(p.id || "").trim() && 
+                                String(d.status || "").trim().toLowerCase() === 'approved'
+                            )
+                            .reduce((sum, d: any) => sum + (Number(d.amount) || 0), 0);
+                            
+                        const pending = deposits.find((d: any) => 
+                            String(d.panitiaId || "").trim() === String(p.id || "").trim() && 
+                            String(d.status || "").trim().toLowerCase() === 'pending'
+                        );
+                        
+                        return {
+                            id: p.id,
+                            name: p.name,
+                            totalCash,
+                            sisaCash: totalCash - totalDeposited,
+                            pendingDepositId: pending?.id,
+                            pendingDepositAmount: (pending as any)?.amount
+                        };
+                    });
+                    
+                    // Filter hanya panitia yang punya uang cash belum disetor atau punya setoran pending
+                    if (!cancelled) setCashRecap(recaps.filter(r => r.sisaCash > 0 || r.pendingDepositId));
+                } catch (cashErr) {
+                    console.warn("Gagal load data rekap cash:", cashErr);
+                }
+
             } catch (err) {
                 console.error("Gagal memuat dashboard:", err);
             } finally {
@@ -301,6 +359,24 @@ export default function SuperAdminDashboard() {
             cancelled = true;
         };
     }, []);
+
+    // Fungsi untuk verifikasi setoran
+    const handleVerifyCash = async (depositId: string) => {
+        const confirm = window.confirm("Apakah Anda yakin uang cash sudah diterima dan ingin diverifikasi?");
+        if (!confirm) return;
+
+        try {
+            await updateDoc(doc(db, "deposits", depositId), { 
+                status: "approved",
+                verifiedAt: new Date()
+            });
+            alert("Setoran berhasil diverifikasi!");
+            window.location.reload(); 
+        } catch (error) {
+            console.error("Error verifying deposit:", error);
+            alert("Gagal memverifikasi setoran.");
+        }
+    };
 
     const checkedShown = useCountUp(stats.checkedIn, 900);
     const rawPercent = stats.total > 0 ? (stats.checkedIn / stats.total) * 100 : 0;
@@ -414,6 +490,59 @@ export default function SuperAdminDashboard() {
                     </div>
                 </Link>
             </section>
+
+            {/* ========================================================= */}
+            {/* SECTION REKAP CASH PANITIA (VERIFIKASI SETORAN) */}
+            {/* ========================================================= */}
+            {cashRecap.length > 0 && (
+                <section className="scroll-mt-4">
+                    <div className="flex items-center justify-between px-1 mb-3">
+                        <h2 className="text-base font-bold text-white">Rekap Cash Panitia</h2>
+                    </div>
+                    <div className="space-y-2">
+                        {cashRecap.map((panitia) => (
+                            <div key={panitia.id} className="relative overflow-hidden rounded-2xl border border-white/[0.05] bg-[#121214]/70 p-4 flex justify-between items-center transition-all duration-300 hover:border-white/10">
+                                <div className="flex items-center gap-3">
+                                    <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-bold ring-1 ${avatarTone(panitia.name)}`}>
+                                        {panitia.name.charAt(0).toUpperCase()}
+                                    </div>
+                                    <div>
+                                        <h3 className="text-sm font-bold text-white">{panitia.name}</h3>
+                                        <p className="text-[11px] font-medium text-zinc-500 mt-0.5">Total Cash: Rp {panitia.totalCash.toLocaleString('id-ID')}</p>
+                                        <div className="mt-1">
+                                            <span className="text-[9px] font-bold text-zinc-500 uppercase tracking-wider block">Belum Setor</span>
+                                            <span className={`text-sm font-bold ${panitia.sisaCash > 0 ? 'text-amber-400' : 'text-emerald-500'}`}>
+                                                Rp {panitia.sisaCash.toLocaleString('id-ID')}
+                                            </span>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div>
+                                    {panitia.sisaCash === 0 ? (
+                                        <div className="bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 px-3 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1.5">
+                                            <CheckCircle2 size={12} /> Lunas
+                                        </div>
+                                    ) : panitia.pendingDepositId ? (
+                                        <button
+                                            onClick={() => handleVerifyCash(panitia.pendingDepositId!)}
+                                            className="bg-indigo-500 hover:bg-indigo-400 text-white px-3 py-1.5 rounded-full text-[11px] font-bold transition-all shadow-lg shadow-indigo-500/20 active:scale-95"
+                                        >
+                                            Verifikasi Setoran (Rp {panitia.pendingDepositAmount?.toLocaleString('id-ID')})
+                                        </button>
+                                    ) : (
+                                        <button
+                                            disabled
+                                            className="bg-white/5 border border-white/5 text-zinc-500 px-3 py-1.5 rounded-full text-[11px] font-bold cursor-not-allowed"
+                                        >
+                                            Menunggu Panitia
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                </section>
+            )}
 
             <section ref={recentRef} className="scroll-mt-4">
                 <div className="flex items-center justify-between px-1 mb-3">
